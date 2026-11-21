@@ -1,4 +1,5 @@
 import os
+import base64
 import time
 import ipaddress
 import socket
@@ -7,7 +8,7 @@ from urllib.parse import urlparse
 import httpx
 
 from pydantic import BaseModel, ConfigDict
-from mcp.types import ToolAnnotations
+from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 
@@ -66,7 +67,7 @@ def normalize_result(item: dict) -> dict:
         "source_label": item.get("source_label"),
         "caption_original": item.get("caption_original"),
         "caption_english": item.get("caption_english"),
-        "image_url": item.get("image_url"),
+        "image_url": item.get("thumbnail_url") or item.get("image_url"),
         "source_url": item.get("source_url"),
     }
 
@@ -158,10 +159,89 @@ async def identify_flag_from_image(
         for item in payload.get("results", [])
     ]
 
-    return {
+    structured = {
         "result_count": len(results),
         "results": results,
     }
+
+    output_content = [
+        TextContent(
+            type="text",
+            text=f"FindMyFlag found {len(results)} candidate matches.",
+        )
+    ]
+
+    # Best-effort visual previews for the top matches.
+    # Preview failures must never fail the identification itself.
+    preview_limit = min(4, len(results))
+
+    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(8.0, connect=3.0),
+        follow_redirects=False,
+    ) as preview_client:
+        for rank, result in enumerate(results[:preview_limit], start=1):
+            preview_url = result.get("image_url")
+
+            if not preview_url:
+                print(f"FMF_PREVIEW rank={rank} no_url", flush=True)
+                continue
+
+            try:
+                validate_remote_image_url(preview_url)
+                print(f"FMF_PREVIEW rank={rank} validated", flush=True)
+
+                preview = await preview_client.get(preview_url)
+                print(
+                    f"FMF_PREVIEW rank={rank} "
+                    f"status={preview.status_code} "
+                    f"bytes={len(preview.content)}",
+                    flush=True,
+                )
+
+                if preview.status_code != 200:
+                    continue
+
+                preview_type = (
+                    preview.headers.get("content-type", "")
+                    .split(";")[0]
+                    .lower()
+                )
+
+                print(
+                    f"FMF_PREVIEW rank={rank} mime={preview_type!r}",
+                    flush=True,
+                )
+
+                if not preview_type.startswith("image/"):
+                    continue
+
+                if not preview.content or len(preview.content) > 2 * 1024 * 1024:
+                    print(f"FMF_PREVIEW rank={rank} size_rejected", flush=True)
+                    continue
+
+                output_content.append(
+                    ImageContent(
+                        type="image",
+                        data=base64.b64encode(preview.content).decode("ascii"),
+                        mimeType=preview_type,
+                    )
+                )
+
+                print(f"FMF_PREVIEW rank={rank} appended", flush=True)
+
+            except (ValueError, httpx.HTTPError) as exc:
+                print(
+                    f"FMF_PREVIEW rank={rank} "
+                    f"error={type(exc).__name__}",
+                    flush=True,
+                )
+                continue
+
+    return CallToolResult(
+        content=output_content,
+        structuredContent=structured,
+        isError=False,
+    )
 
 
 if __name__ == "__main__":
