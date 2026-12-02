@@ -7,3 +7,8 @@ __pycache__/
 # Local runtime and historical backups
 .venv-contabo/
 server.py.pre-*
+
+# Local Python environments and rollback
+/.venv-contabo
+/.venv-contabo-rollback-*
+/.venv-maintenance*
