@@ -1,3 +1,4 @@
+from client_security import client_identity
 import os
 import base64
 import time
@@ -169,7 +170,12 @@ async def identify_flag_from_image(
             response = await client.post(
                 API_URL,
                 params={"top_k": top_k},
-                headers={"X-FMF-Internal-Token": token},
+                headers={
+                    "X-FMF-Internal-Token": token,
+                    "X-FMF-Platform": client_identity.get()[0],
+                    "X-FMF-Identity-Status": client_identity.get()[1],
+                    "X-FMF-Input-Source": "file" if file else "url",
+                },
                 files={
                     "file": (
                         "image",

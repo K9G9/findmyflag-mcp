@@ -40,6 +40,7 @@ def resolve_public_host(host):
             or ip.is_link_local
             or getattr(ip, "ipv4_mapped", None) is not None
         ):
+            print("FMF_SECURITY category=non_public_address", flush=True)
             raise ImageDownloadError("Non-public address rejected.")
 
     return ips
@@ -72,6 +73,7 @@ def download_image(url, max_bytes, timeout=30):
     deadline = time.monotonic() + timeout
 
     if len(url) > 16384 or any(ord(c) < 33 for c in url):
+        print("FMF_SECURITY category=invalid_url", flush=True)
         raise ImageDownloadError("Invalid image URL.")
 
     parsed = urlsplit(url)
@@ -84,6 +86,7 @@ def download_image(url, max_bytes, timeout=30):
         or parsed.port not in (None, 443)
         or parsed.fragment
     ):
+        print("FMF_SECURITY category=url_rejected", flush=True)
         raise ImageDownloadError("Image URL rejected.")
 
     host = parsed.hostname.encode("idna").decode("ascii")
@@ -137,6 +140,7 @@ def download_image(url, max_bytes, timeout=30):
         length = response.getheader("Content-Length")
         if length is not None:
             if int(length) < 0 or int(length) > max_bytes:
+                print("FMF_SECURITY category=image_too_large", flush=True)
                 raise ImageDownloadError("Image too large.")
 
         mime = response.getheader(
@@ -144,6 +148,7 @@ def download_image(url, max_bytes, timeout=30):
         ).split(";")[0].strip().lower()
 
         if not mime.startswith("image/"):
+            print("FMF_SECURITY category=invalid_content_type", flush=True)
             raise ImageDownloadError("Invalid content type.")
 
         content = bytearray()
@@ -161,6 +166,7 @@ def download_image(url, max_bytes, timeout=30):
             content.extend(chunk)
 
             if len(content) > max_bytes:
+                print("FMF_SECURITY category=image_too_large", flush=True)
                 raise ImageDownloadError("Image too large.")
 
         if not content:

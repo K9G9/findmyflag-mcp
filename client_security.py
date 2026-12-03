@@ -1,3 +1,4 @@
+from contextvars import ContextVar
 from urllib.parse import unquote
 from cryptography import x509
 from cryptography.x509.oid import ExtendedKeyUsageOID
@@ -45,6 +46,40 @@ PUBLIC_DISABLED = Path(
 )
 
 
+def classify_client(headers, verified):
+    if verified:
+        return "chatgpt", "verified"
+
+    ua = headers.get("user-agent", "").lower()
+
+    for marker, platform in (
+        ("chatgpt", "chatgpt"),
+        ("claude", "claude"),
+        ("copilot", "copilot"),
+        ("gemini", "gemini"),
+        ("perplexity", "perplexity"),
+    ):
+        if marker in ua:
+            return platform, "self_reported"
+
+    for marker, client in (
+        ("inspector", "inspector"),
+        ("curl/", "curl"),
+        ("python", "python"),
+        ("httpx", "httpx"),
+        ("mozilla/", "browser"),
+    ):
+        if marker in ua:
+            return client, "detected"
+
+    return "unknown", "unknown"
+
+
+client_identity = ContextVar(
+    "client_identity", default=("unknown", "unknown")
+)
+
+
 class ClientSecurityMiddleware:
     def __init__(self, app):
         self.app = app
@@ -53,6 +88,12 @@ class ClientSecurityMiddleware:
         if scope["type"] == "http":
             headers = Headers(scope=scope)
             verified = verified_openai_client(headers)
+
+            platform, identity = classify_client(headers, verified)
+            print(
+                f"FMF_MCP_REQUEST platform={platform} identity={identity}",
+                flush=True,
+            )
 
             if PUBLIC_DISABLED.exists() and not verified:
                 response = JSONResponse(
@@ -65,4 +106,14 @@ class ClientSecurityMiddleware:
             scope.setdefault("state", {})
             scope["state"]["verified_openai"] = verified
 
-        await self.app(scope, receive, send)
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        token = client_identity.set(
+            classify_client(headers, verified)
+        )
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            client_identity.reset(token)
