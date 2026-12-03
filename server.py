@@ -72,6 +72,47 @@ def normalize_result(item: dict) -> dict:
     }
 
 
+from secure_images import fetch_image, validate_image
+
+import asyncio
+from functools import wraps
+
+MCP_SEARCH_LIMIT = int(
+    os.environ.get("FMF_MCP_MAX_CONCURRENT", "16")
+)
+
+MCP_SEARCH_SLOTS = asyncio.Semaphore(MCP_SEARCH_LIMIT)
+
+
+def limit_search_concurrency(func):
+    @wraps(func)
+    async def wrapped(*args, **kwargs):
+        try:
+            await asyncio.wait_for(
+                MCP_SEARCH_SLOTS.acquire(), timeout=2
+            )
+        except asyncio.TimeoutError:
+            return tool_error(
+                "FindMyFlag is busy. Please retry shortly."
+            )
+
+        try:
+            return await func(*args, **kwargs)
+        finally:
+            MCP_SEARCH_SLOTS.release()
+
+    return wrapped
+
+from urllib.parse import urljoin
+
+
+def tool_error(message):
+    return CallToolResult(
+        content=[TextContent(type="text", text=message)],
+        isError=True,
+    )
+
+
 class ChatGPTFile(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -92,46 +133,38 @@ class ChatGPTFile(BaseModel):
     annotations=ToolAnnotations(
         readOnlyHint=True,
         destructiveHint=False,
-        openWorldHint=False,
+        openWorldHint=True,
     ),
     meta={"openai/fileParams": ["file"]},
 )
+@limit_search_concurrency
 async def identify_flag_from_image(
-    file: ChatGPTFile,
+    file: ChatGPTFile | None = None,
     top_k: int = 10,
-) -> dict:
+    image_url: str | None = None,
+) -> CallToolResult:
     top_k = max(1, min(int(top_k), 20))
 
     token = os.environ.get("FMF_INTERNAL_TOKEN")
     if not token:
-        return {"error": "FindMyFlag internal authentication is not configured."}
+        return tool_error("FindMyFlag is temporarily unavailable.")
+
+    if (file is None) == (image_url is None):
+        return tool_error("Provide exactly one image file or HTTPS image URL.")
 
     try:
-        image_url = file.download_url
-        validate_remote_image_url(image_url)
+        source_url = file.download_url if file else image_url
+
+        content, _ = await fetch_image(
+            source_url, MAX_IMAGE_BYTES, timeout=30
+        )
+        content_type = validate_image(content)
 
         async with httpx.AsyncClient(
             timeout=httpx.Timeout(30.0, connect=3.0),
             follow_redirects=False,
+            trust_env=False,
         ) as client:
-
-            image = await client.get(image_url)
-
-            if image.status_code != 200:
-                return {"error": "Unable to retrieve the supplied image."}
-
-            content = image.content
-
-            if not content:
-                return {"error": "The supplied image was empty."}
-
-            if len(content) > MAX_IMAGE_BYTES:
-                return {"error": "Image exceeds the maximum allowed size."}
-
-            content_type = image.headers.get("content-type", "").split(";")[0].lower()
-
-            if not content_type.startswith("image/"):
-                return {"error": "The supplied URL did not return an image."}
 
             response = await client.post(
                 API_URL,
@@ -150,14 +183,19 @@ async def identify_flag_from_image(
             payload = response.json()
 
     except ValueError:
-        return {"error": "The supplied image URL is not allowed."}
+        return tool_error("Unable to process the supplied image.")
     except httpx.HTTPError:
-        return {"error": "FindMyFlag search service could not process the image."}
+        return tool_error("FindMyFlag search service is temporarily unavailable.")
 
     results = [
         normalize_result(item)
         for item in payload.get("results", [])
     ]
+
+    for result in results:
+        url = result.get("image_url")
+        if url and url.startswith("/") and not url.startswith("//"):
+            result["image_url"] = urljoin("https://findmyflag.com", url)
 
     structured = {
         "result_count": len(results),
@@ -175,67 +213,31 @@ async def identify_flag_from_image(
     # Preview failures must never fail the identification itself.
     preview_limit = min(4, len(results))
 
-    async with httpx.AsyncClient(
-        timeout=httpx.Timeout(8.0, connect=3.0),
-        follow_redirects=False,
-    ) as preview_client:
-        for rank, result in enumerate(results[:preview_limit], start=1):
-            preview_url = result.get("image_url")
+    for rank, result in enumerate(results[:preview_limit], start=1):
+        preview_url = result.get("image_url")
+        if not preview_url:
+            continue
 
-            if not preview_url:
-                print(f"FMF_PREVIEW rank={rank} no_url", flush=True)
-                continue
+        try:
+            preview, _ = await fetch_image(
+                preview_url, 2 * 1024 * 1024, timeout=8
+            )
+            preview_type = validate_image(preview)
 
-            try:
-                validate_remote_image_url(preview_url)
-                print(f"FMF_PREVIEW rank={rank} validated", flush=True)
-
-                preview = await preview_client.get(preview_url)
-                print(
-                    f"FMF_PREVIEW rank={rank} "
-                    f"status={preview.status_code} "
-                    f"bytes={len(preview.content)}",
-                    flush=True,
+            output_content.append(
+                ImageContent(
+                    type="image",
+                    data=base64.b64encode(preview).decode("ascii"),
+                    mimeType=preview_type,
                 )
+            )
+            print(f"FMF_PREVIEW rank={rank} appended", flush=True)
 
-                if preview.status_code != 200:
-                    continue
-
-                preview_type = (
-                    preview.headers.get("content-type", "")
-                    .split(";")[0]
-                    .lower()
-                )
-
-                print(
-                    f"FMF_PREVIEW rank={rank} mime={preview_type!r}",
-                    flush=True,
-                )
-
-                if not preview_type.startswith("image/"):
-                    continue
-
-                if not preview.content or len(preview.content) > 2 * 1024 * 1024:
-                    print(f"FMF_PREVIEW rank={rank} size_rejected", flush=True)
-                    continue
-
-                output_content.append(
-                    ImageContent(
-                        type="image",
-                        data=base64.b64encode(preview.content).decode("ascii"),
-                        mimeType=preview_type,
-                    )
-                )
-
-                print(f"FMF_PREVIEW rank={rank} appended", flush=True)
-
-            except (ValueError, httpx.HTTPError) as exc:
-                print(
-                    f"FMF_PREVIEW rank={rank} "
-                    f"error={type(exc).__name__}",
-                    flush=True,
-                )
-                continue
+        except Exception as exc:
+            print(
+                f"FMF_PREVIEW rank={rank} error={type(exc).__name__}",
+                flush=True,
+            )
 
     return CallToolResult(
         content=output_content,
@@ -245,10 +247,11 @@ async def identify_flag_from_image(
 
 
 if __name__ == "__main__":
-    mcp.run(
-        transport="streamable-http",
+    import uvicorn
+    from client_security import ClientSecurityMiddleware
+
+    app = mcp.streamable_http_app(
         host="127.0.0.1",
-        port=8010,
         streamable_http_path="/mcp",
         stateless_http=True,
         json_response=True,
@@ -268,4 +271,13 @@ if __name__ == "__main__":
                 "http://[::1]:*",
             ],
         ),
+    )
+
+    app.add_middleware(ClientSecurityMiddleware)
+
+    uvicorn.run(
+        app,
+        host="127.0.0.1",
+        port=8010,
+        proxy_headers=False,
     )
